@@ -27,6 +27,12 @@ window.__ModuleLoader__.load({
     const REFRESH_INTERVAL_MS = 15000
     /** 会话表默认最多渲染多少行(其余折叠, 避免一次渲染上百行)。 */
     const SESSION_PAGE_SIZE = 100
+    /**
+     * Issue #1: 投影缓存清理已暂停(保护会话标题)。
+     * host 的 /api/state 会带 cacheCleanupPaused:true; 这里同时保留常量兜底。
+     */
+    const CACHE_CLEANUP_PAUSED = true
+    const CACHE_CLEANUP_PAUSED_REASON = 'cache-cleanup-paused'
 
     // ------------------------------------------------------------------
     // 基础工具(纯函数, 便于单测)
@@ -137,8 +143,8 @@ window.__ModuleLoader__.load({
       return {
         version: 1,
         autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
-        cacheCleanup: { enabled: true, unusedDays: 90 },
-        protect: { pinnedSessions: true, sessionIds: [], workspaces: [] },
+        cacheCleanup: { enabled: false, unusedDays: 90 },
+        protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
         limits: { maxOperationsPerRun: 50 },
         dryRun: false,
       }
@@ -174,6 +180,7 @@ window.__ModuleLoader__.load({
         },
         protect: {
           pinnedSessions: boolOr(protect.pinnedSessions, defaults.protect.pinnedSessions),
+          worktrees: boolOr(protect.worktrees, defaults.protect.worktrees),
           sessionIds: normalizeStringArray(protect.sessionIds),
           workspaces: normalizeStringArray(protect.workspaces),
         },
@@ -200,6 +207,7 @@ window.__ModuleLoader__.load({
         },
         protect: {
           pinnedSessions: cfg.protect.pinnedSessions,
+          worktrees: cfg.protect.worktrees,
           sessionIds: parseLines(text.sessionIds),
           workspaces: parseLines(text.workspaces),
         },
@@ -291,6 +299,7 @@ window.__ModuleLoader__.load({
         counts: normalizeCounts(root.counts),
         nextRunAt: toFiniteNumber(root.nextRunAt, 0),
         pluginVersion: typeof root.pluginVersion === 'string' ? root.pluginVersion : '',
+        cacheCleanupPaused: root.cacheCleanupPaused === true || CACHE_CLEANUP_PAUSED,
         warnings: normalizeStringArray(root.warnings),
       }
     }
@@ -346,10 +355,16 @@ window.__ModuleLoader__.load({
       return mode ? String(mode) : '—'
     }
 
-    /** 单条会话 → 状态标签。 */
-    function statusLabel(row) {
+    function reasonLabel(reason) {
+      if (reason === CACHE_CLEANUP_PAUSED_REASON) return '缓存清理已暂停，已保留'
+      return reason || '?'
+    }
+
+    /** 单条会话 → 状态标签。paused=true 时明确显示清理已暂停，而不是“可清理”。 */
+    function statusLabel(row, paused) {
+      const isPaused = paused !== false
       if (!row) return '—'
-      if (row.archived && row.eligibleCache) return '可清理缓存'
+      if (row.archived && row.eligibleCache) return isPaused ? '清理已暂停' : '可清理缓存'
       if (row.archived) return '已归档'
       if (row.protected) return '受保护'
       if (row.eligibleArchive) return '可归档'
@@ -359,7 +374,7 @@ window.__ModuleLoader__.load({
     function statusClass(row) {
       const label = statusLabel(row)
       if (label === '可归档') return 'good'
-      if (label === '可清理缓存') return 'warn'
+      if (label === '可清理缓存' || label === '清理已暂停') return 'warn'
       if (label === '已归档') return 'muted'
       if (label === '受保护') return 'danger'
       return 'muted'
@@ -368,9 +383,15 @@ window.__ModuleLoader__.load({
     function runSummary(result, dryRun) {
       const r = result || normalizeRunResult(null)
       const parts = []
+      let pausedSkipped = 0
+      for (let i = 0; i < r.skipped.length; i++) {
+        if (r.skipped[i].reason === CACHE_CLEANUP_PAUSED_REASON) pausedSkipped++
+      }
+      const otherSkipped = r.skipped.length - pausedSkipped
       if (r.archived.length) parts.push((dryRun ? '将归档 ' : '已归档 ') + r.archived.length + ' 个会话')
       if (r.cachePurged.length) parts.push((dryRun ? '将清理 ' : '已清理 ') + r.cachePurged.length + ' 个投影缓存')
-      if (r.skipped.length) parts.push('跳过 ' + r.skipped.length + ' 个')
+      if (pausedSkipped) parts.push('缓存清理已暂停（' + pausedSkipped + ' 个候选保留，未删除缓存）')
+      if (otherSkipped) parts.push('跳过 ' + otherSkipped + ' 个')
       if (r.errors.length) parts.push('错误 ' + r.errors.length + ' 个')
       return (dryRun ? '预览(未做任何变更):' : '执行完成:') + (parts.length ? parts.join('，') : '没有符合条件的会话')
     }
@@ -515,14 +536,14 @@ window.__ModuleLoader__.load({
     // 小组件(纯渲染函数: 不调用 hooks, 只有 Panel 用 hooks)
     // ------------------------------------------------------------------
 
-    function StatGrid(counts) {
+    function StatGrid(counts, paused) {
       const items = [
         ['stored', '会话总数', counts.stored],
         ['live', '活动中', counts.live],
         ['archived', '已归档', counts.archived],
         ['pinned', '置顶', counts.pinned],
         ['eligibleArchive', '可归档', counts.eligibleArchive],
-        ['eligibleCache', '可清理缓存', counts.eligibleCache],
+        ['eligibleCache', paused ? '清理候选（暂停）' : '可清理缓存', counts.eligibleCache],
       ]
       return h('div', { className: 'aa-grid' }, items.map((item) => h('div', {
         key: item[0], className: 'aa-stat', 'data-testid': 'aa-stat-' + item[0],
@@ -539,9 +560,13 @@ window.__ModuleLoader__.load({
       const busy = props.busy
       const loading = props.loading
       const confirmRun = props.confirmRun
+      const paused = props.paused === true
       const confirmText = '确认执行？将按当前配置归档最多 ' + counts.eligibleArchive +
-        ' 个会话（可恢复），并清理最多 ' + counts.eligibleCache + ' 个可重建的投影缓存（单次上限 ' +
-        effective.limits.maxOperationsPerRun + '）。'
+        ' 个会话（可恢复）' +
+        (paused
+          ? '；缓存清理已暂停，不会删除任何投影缓存'
+          : '，并清理最多 ' + counts.eligibleCache + ' 个可重建的投影缓存') +
+        '（单次上限 ' + effective.limits.maxOperationsPerRun + '）。'
       return h('div', { className: 'aa-card' }, [
         h('div', { className: 'aa-card-head' }, [
           h('div', { className: 'aa-card-title' }, '状态'),
@@ -560,7 +585,7 @@ window.__ModuleLoader__.load({
             }, '立即执行'),
           ]),
         ]),
-        StatGrid(counts),
+        StatGrid(counts, paused),
         h('div', { className: 'aa-meta' }, [
           h('span', null, ['最近运行：', h('b', { 'data-testid': 'aa-last-run' }, formatRelative(state ? state.lastRunAt : 0) + (state && state.lastRunAt ? '（' + formatTime(state.lastRunAt) + '）' : ''))]),
           h('span', null, ['下次巡检：', h('b', { 'data-testid': 'aa-next-run' }, state && state.nextRunAt > 0 ? formatTime(state.nextRunAt) : '未启用')]),
@@ -590,6 +615,7 @@ window.__ModuleLoader__.load({
           type: 'number', className: 'aa-num', min: props.min, max: props.max, step: 1,
           value: props.value === '' || props.value == null ? '' : String(props.value),
           'data-testid': props.testId,
+          disabled: props.disabled === true,
           onChange: (event) => props.onChange(event && event.target ? event.target.value : ''),
         }),
         h('span', { className: 'aa-label' }, props.unit || ''),
@@ -614,6 +640,7 @@ window.__ModuleLoader__.load({
       const auto = draft.autoArchive
       const cache = draft.cacheCleanup
       const patch = props.patchSection
+      const paused = props.paused === true
       return h('div', { className: 'aa-card' }, [
         h('div', { className: 'aa-card-head' }, [
           h('div', { className: 'aa-card-title' }, '配置'),
@@ -635,17 +662,28 @@ window.__ModuleLoader__.load({
         ]),
         auto.enabled ? null : h('div', { className: 'aa-hint', 'data-testid': 'aa-auto-disabled-hint' }, '自动归档已关闭：自动巡检不会归档会话，手动执行也只在开关打开时归档（预览仍会列出候选）。'),
         h('div', { className: 'aa-row' }, [
-          Switch({ on: cache.enabled, label: '启用缓存清理', testId: 'aa-cache-enabled', onToggle: (next) => patch('cacheCleanup', 'enabled', next) }),
-          h('span', { className: 'aa-label' }, '缓存清理'),
+          Switch({
+            on: paused ? false : cache.enabled,
+            disabled: paused,
+            label: paused ? '缓存清理已暂停' : '启用缓存清理',
+            testId: 'aa-cache-enabled',
+            onToggle: (next) => patch('cacheCleanup', 'enabled', next),
+          }),
+          h('span', { className: 'aa-label' }, paused ? '缓存清理（已暂停）' : '缓存清理'),
           NumberField({
             label: '已归档且无活动超过', unit: '天', min: 1, max: 3650, value: cache.unusedDays,
-            testId: 'aa-unused-days', onChange: (value) => patch('cacheCleanup', 'unusedDays', value),
+            testId: 'aa-unused-days', disabled: paused,
+            onChange: (value) => patch('cacheCleanup', 'unusedDays', value),
           }),
           NumberField({
             label: '单次操作上限', unit: '个', min: 1, max: 500, value: draft.limits.maxOperationsPerRun,
             testId: 'aa-max-ops', onChange: (value) => patch('limits', 'maxOperationsPerRun', value),
           }),
         ]),
+        paused
+          ? h('div', { className: 'aa-hint', 'data-testid': 'aa-cache-paused-config-hint' },
+            '缓存清理已暂停：删除投影缓存会让 DSH 会话列表显示为 Untitled。此开关与天数仅保留用于兼容旧配置和预览候选；旧配置里的 enabled=true 也不会执行删除。')
+          : null,
         h('div', { className: 'aa-row' }, [
           Switch({ on: draft.dryRun, label: '仅预览（dryRun）', testId: 'aa-dryrun', onToggle: (next) => patch('dryRun', null, next) }),
           h('span', { className: 'aa-label' }, '仅预览（dryRun）'),
@@ -654,7 +692,11 @@ window.__ModuleLoader__.load({
         h('div', { className: 'aa-row' }, [
           Switch({ on: draft.protect.pinnedSessions, label: '保护置顶会话', testId: 'aa-protect-pinned', onToggle: (next) => patch('protect', 'pinnedSessions', next) }),
           h('span', { className: 'aa-label' }, '保护置顶会话'),
+          Switch({ on: draft.protect.worktrees, label: '保护工作树会话', testId: 'aa-protect-worktrees', onToggle: (next) => patch('protect', 'worktrees', next) }),
+          h('span', { className: 'aa-label' }, '保护工作树会话'),
         ]),
+        h('div', { className: 'aa-hint', 'data-testid': 'aa-worktree-hint' },
+          'DSH 0.2.2 起，归档创建过工作树的会话可能连带删除干净的检出目录（分支保留）。默认不自动归档工作树里的会话。'),
         h('div', { className: 'aa-row', style: { alignItems: 'flex-start', flexDirection: 'column', gap: '6px' } }, [
           h('span', { className: 'aa-label' }, '保护名单 · 会话 id（每行一个，永不自动归档）'),
           h('textarea', {
@@ -695,12 +737,13 @@ window.__ModuleLoader__.load({
       const rows = props.sessions
       const filter = props.filter
       const selected = props.selected
+      const paused = props.paused === true
       const filtered = rows.filter((row) => sessionMatchesFilter(row, filter))
       const visible = props.expanded ? filtered : filtered.slice(0, SESSION_PAGE_SIZE)
       const tabs = [
         ['all', '全部', rows.length],
         ['archive', '可归档', rows.filter((row) => row.eligibleArchive).length],
-        ['cache', '可清理', rows.filter((row) => row.eligibleCache).length],
+        ['cache', paused ? '清理候选' : '可清理', rows.filter((row) => row.eligibleCache).length],
         ['archived', '已归档', rows.filter((row) => row.archived).length],
       ]
       const body = visible.length
@@ -716,7 +759,7 @@ window.__ModuleLoader__.load({
           ]),
           h('td', { className: 'aa-label' }, row.workspaceName || '未分组'),
           h('td', { className: 'aa-label' }, formatIdle(row.idleDays)),
-          h('td', null, h('span', { className: 'aa-badge ' + statusClass(row) }, statusLabel(row))),
+          h('td', null, h('span', { className: 'aa-badge ' + statusClass(row) }, statusLabel(row, paused))),
           h('td', null, row.archived ? h('button', {
             type: 'button', className: 'aa-link', 'data-testid': 'aa-restore-row',
             disabled: !!props.busy, onClick: () => props.onRestore([row.id]),
@@ -763,6 +806,10 @@ window.__ModuleLoader__.load({
       const result = props.result
       if (!result) return null
       const detail = []
+      const pausedSkipped = []
+      for (let i = 0; i < result.skipped.length; i++) {
+        if (result.skipped[i].reason === CACHE_CLEANUP_PAUSED_REASON) pausedSkipped.push(result.skipped[i])
+      }
       if (result.archived.length) {
         detail.push(h('div', { key: 'archived', className: 'aa-hint', 'data-testid': 'aa-result-archived' },
           '归档：' + result.archived.slice(0, 5).map((row) => row.title || shortId(row.id)).join('、') +
@@ -773,9 +820,13 @@ window.__ModuleLoader__.load({
           '清理缓存：' + result.cachePurged.slice(0, 5).map((row) => row.title || shortId(row.id)).join('、') +
           (result.cachePurged.length > 5 ? ' 等 ' + result.cachePurged.length + ' 个' : '')))
       }
+      if (pausedSkipped.length) {
+        detail.push(h('div', { key: 'cache-paused', className: 'aa-hint', 'data-testid': 'aa-result-cache-paused' },
+          '缓存清理已暂停，已保留 ' + pausedSkipped.length + ' 个会话的投影缓存（未删除）'))
+      }
       if (result.skipped.length) {
         detail.push(h('div', { key: 'skipped', className: 'aa-hint', 'data-testid': 'aa-result-skipped' },
-          '跳过：' + result.skipped.slice(0, 5).map((row) => shortId(row.id) + '(' + (row.reason || '?') + ')').join('、') +
+          '跳过：' + result.skipped.slice(0, 5).map((row) => shortId(row.id) + '(' + reasonLabel(row.reason) + ')').join('、') +
           (result.skipped.length > 5 ? ' 等 ' + result.skipped.length + ' 个' : '')))
       }
       if (result.errors.length) {
@@ -805,16 +856,22 @@ window.__ModuleLoader__.load({
           h('span', { className: 'aa-card-sub', 'data-testid': 'aa-history-count' }, '共 ' + props.history.length + ' 条'),
         ]),
         history.length
-          ? h('ul', { className: 'aa-hist', 'data-testid': 'aa-history' }, history.map((row, index) => h('li', {
-            key: row.runId || ('h' + index),
-          }, [
-            h('span', { className: 'aa-mono' }, formatTime(row.at || row.finishedAt)),
-            h('span', { className: 'aa-label' }, modeLabel(row.mode)),
-            h('span', null, '归档 ' + row.archived.length),
-            h('span', null, '清理 ' + row.cachePurged.length),
-            h('span', { className: 'aa-label' }, '跳过 ' + row.skipped.length),
-            row.errors.length ? h('span', { className: 'aa-badge danger' }, '错误 ' + row.errors.length) : null,
-          ])))
+          ? h('ul', { className: 'aa-hist', 'data-testid': 'aa-history' }, history.map((row, index) => {
+            let pausedCount = 0
+            for (let i = 0; i < row.skipped.length; i++) {
+              if (row.skipped[i].reason === CACHE_CLEANUP_PAUSED_REASON) pausedCount++
+            }
+            return h('li', {
+              key: row.runId || ('h' + index),
+            }, [
+              h('span', { className: 'aa-mono' }, formatTime(row.at || row.finishedAt)),
+              h('span', { className: 'aa-label' }, modeLabel(row.mode)),
+              h('span', null, '归档 ' + row.archived.length),
+              h('span', null, '清理 ' + row.cachePurged.length + (pausedCount ? '（暂停保留 ' + pausedCount + '）' : '')),
+              h('span', { className: 'aa-label' }, '跳过 ' + row.skipped.length),
+              row.errors.length ? h('span', { className: 'aa-badge danger' }, '错误 ' + row.errors.length) : null,
+            ])
+          }))
           : h('div', { className: 'aa-empty' }, '暂无运行记录'),
       ])
     }
@@ -1010,11 +1067,12 @@ window.__ModuleLoader__.load({
       const effective = stateData ? stateData.effective : defaultConfig()
       const counts = stateData ? stateData.counts : normalizeCounts(null)
       const lastResult = runResult || (stateData ? stateData.lastResult : null)
+      const cacheCleanupPaused = stateData ? stateData.cacheCleanupPaused === true : true
 
       return h('div', { className: 'aa-panel', 'data-testid': 'aa-panel' }, [
         h('div', { className: 'aa-head' }, [
           h('div', { className: 'aa-title' }, '自动归档'),
-          h('div', { className: 'aa-sub' }, '超过设定天数且无活动的会话自动归档（可随时恢复）；已归档且长期未用的会话只清理可重建的投影缓存，绝不删除会话记录、附件或工作区文件。'),
+          h('div', { className: 'aa-sub' }, '超过设定天数且无活动的会话自动归档（可随时恢复）；缓存清理已暂停：删除投影缓存会让 DSH 列表标题变成 Untitled，当前版本不删除任何缓存或会话记录。'),
         ]),
         error ? h('div', { className: 'aa-error', role: 'alert', 'data-testid': 'aa-error' }, error) : null,
         notice ? h('div', { className: 'aa-notice', role: 'status', 'data-testid': 'aa-notice' }, notice) : null,
@@ -1023,6 +1081,10 @@ window.__ModuleLoader__.load({
           : null,
         effective.dryRun
           ? h('div', { className: 'aa-warn', 'data-testid': 'aa-dryrun-hint' }, '当前开启了「仅预览（dryRun）」：自动巡检也只预览，不会归档或清理。')
+          : null,
+        cacheCleanupPaused
+          ? h('div', { className: 'aa-warn', 'data-testid': 'aa-cache-paused-hint' },
+            '缓存清理已暂停：DSH 会话列表从投影缓存读取标题，删除缓存会让会话显示为 Untitled。当前版本只保留候选预览与配置兼容，不会删除任何投影缓存；旧配置里的 cacheCleanup.enabled=true 同样受保护。已有 Untitled 会话不会被本补丁自动修复。')
           : null,
         stateData && stateData.warnings && stateData.warnings.length
           ? h('div', { className: 'aa-warn', 'data-testid': 'aa-warnings' }, '宿主提示：' + stateData.warnings.slice(0, 3).join('；'))
@@ -1034,6 +1096,7 @@ window.__ModuleLoader__.load({
           busy: busy,
           loading: loading,
           confirmRun: confirmRun,
+          paused: cacheCleanupPaused,
           setConfirmRun: setConfirmRun,
           onRefresh: onRefresh,
           onRun: onRun,
@@ -1043,6 +1106,7 @@ window.__ModuleLoader__.load({
           dirty: dirty,
           busy: busy,
           protectText: protectText,
+          paused: cacheCleanupPaused,
           patchSection: patchSection,
           patchProtectText: patchProtectText,
           onSave: onSave,
@@ -1058,11 +1122,12 @@ window.__ModuleLoader__.load({
           expanded: expanded,
           setExpanded: setExpanded,
           busy: busy,
+          paused: cacheCleanupPaused,
           onRestore: onRestore,
         }),
         HistoryCard({ history: history }),
         h('div', { className: 'aa-foot' }, [
-          '安全边界：归档只写会话注册表（可随时恢复），不会删除会话记录；缓存清理只删除可重建的 DSH 投影缓存文件；',
+          '安全边界：归档只写会话注册表（可随时恢复），不会删除会话记录；缓存清理已暂停，当前不删除任何投影缓存（保护列表标题）；',
           '受保护会话（置顶 / 保护名单 / 保护工作区）永不自动归档。手动执行默认可以先「立即预览」确认候选。',
         ]),
       ])
@@ -1145,6 +1210,7 @@ window.__ModuleLoader__.load({
       statusClass,
       runSummary,
       modeLabel,
+      reasonLabel,
       errorMessage,
       createOwnedStyle,
       Panel,

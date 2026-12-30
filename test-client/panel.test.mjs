@@ -108,8 +108,11 @@ function createRoutes(fixtures) {
             at: NOW,
             mode: dryRun ? 'dry-run' : 'manual',
             archived: [{ id: 'session-eligible', title: '可归档会话', lastActivityDays: 20 }],
-            cachePurged: [{ id: 'session-archived', title: '已归档会话', lastActivityDays: 100 }],
-            skipped: [{ id: 'session-live', reason: 'active' }],
+            cachePurged: [],
+            skipped: [
+              { id: 'session-archived', reason: 'cache-cleanup-paused' },
+              { id: 'session-live', reason: 'active' },
+            ],
             errors: [],
             startedAt: NOW,
             finishedAt: NOW + 12,
@@ -173,6 +176,10 @@ test('挂载后 effect 只发 3 个 GET，渲染状态卡与统计数字', async
   ])
   assert.equal(app.findByTestId('aa-loading'), null, '加载完成应移除 loading 提示')
   assert.equal(app.findByTestId('aa-error'), null)
+  const pausedHint = app.findByTestId('aa-cache-paused-hint')
+  assert.ok(pausedHint, '应明确提示缓存清理已暂停及 Untitled 原因')
+  assert.match(pausedHint.props.children, /缓存清理已暂停/)
+  assert.match(pausedHint.props.children, /旧配置里的 cacheCleanup\.enabled=true 同样受保护/)
 
   const text = app.text()
   assert.ok(text.indexOf('自动归档') >= 0)
@@ -249,7 +256,7 @@ test('修改天数后出现未保存提示，保存提交深合并部分配置',
   assert.deepEqual(call.body, {
     autoArchive: { enabled: true, idleDays: 5, checkIntervalMinutes: 30 },
     cacheCleanup: { enabled: true, unusedDays: 90 },
-    protect: { pinnedSessions: true, sessionIds: ['keep-me'], workspaces: ['D:/protected'] },
+    protect: { pinnedSessions: true, worktrees: true, sessionIds: ['keep-me'], workspaces: ['D:/protected'] },
     limits: { maxOperationsPerRun: 50 },
     dryRun: false,
   })
@@ -284,16 +291,17 @@ test('越界输入在提交前被夹紧，非法输入回退默认值', async ()
   const { client, app } = setup()
   await app.settle()
 
+  assert.equal(app.findByTestId('aa-cache-enabled').props.disabled, true, '暂停期间缓存清理开关应禁用')
+  assert.equal(app.findByTestId('aa-unused-days').props.disabled, true, '暂停期间缓存清理天数应禁用')
   await app.change('aa-idle-days', '0')
   await app.change('aa-interval', '9999')
-  await app.change('aa-unused-days', '3651')
   await app.change('aa-max-ops', '9999')
   await app.click('aa-save')
 
   const body = client.fetchStub.lastCall('/api/config').body
   assert.equal(body.autoArchive.idleDays, 1)
   assert.equal(body.autoArchive.checkIntervalMinutes, 1440)
-  assert.equal(body.cacheCleanup.unusedDays, 3650)
+  assert.equal(body.cacheCleanup.unusedDays, 90, '禁用的缓存清理天数保持旧配置原值')
   assert.equal(body.limits.maxOperationsPerRun, 500)
 
   await app.change('aa-idle-days', '')
@@ -315,10 +323,12 @@ test('保护名单按行解析并提交', async () => {
   assert.equal(protect.pinnedSessions, true)
 })
 
-test('开关切换只改草稿，保存后才提交', async () => {
+test('开关切换只改草稿，保存后才提交；暂停期间缓存清理开关被禁用', async () => {
   const { client, app } = setup()
   await app.settle()
 
+  assert.equal(app.findByTestId('aa-cache-enabled').props.disabled, true)
+  assert.equal(app.findByTestId('aa-cache-enabled').props['aria-checked'], 'false', '暂停期间显示为关闭，不诱导用户以为会清理')
   await app.click('aa-auto-enabled')
   await app.click('aa-cache-enabled')
   assert.equal(client.fetchStub.callsTo('/api/config').length, 0, '未保存前不应提交')
@@ -327,7 +337,7 @@ test('开关切换只改草稿，保存后才提交', async () => {
   await app.click('aa-save')
   const body = client.fetchStub.lastCall('/api/config').body
   assert.equal(body.autoArchive.enabled, false)
-  assert.equal(body.cacheCleanup.enabled, false)
+  assert.equal(body.cacheCleanup.enabled, true, '禁用的旧缓存清理开关草稿不被这次点击改写')
 })
 
 test('撤销修改回到生效配置', async () => {
@@ -369,7 +379,9 @@ test('立即预览只发 dryRun:true，不触发确认条', async () => {
   assert.ok(app.findByTestId('aa-result'), '应先显示结果卡')
   assert.match(app.text(), /预览\(未做任何变更\)/)
   assert.match(app.text(), /将归档 1 个会话/)
-  assert.match(app.text(), /将清理 1 个投影缓存/)
+  assert.match(app.text(), /缓存清理已暂停（1 个候选保留，未删除缓存）/)
+  assert.doesNotMatch(app.text(), /将清理 \d+ 个投影缓存/)
+  assert.ok(app.findByTestId('aa-result-cache-paused'), '应明确显示已保留的候选缓存数')
   assert.ok(app.findByTestId('aa-result-skipped'), '应列出跳过项')
 })
 
@@ -404,6 +416,8 @@ test('立即执行需二次确认，确认后 dryRun:false', async () => {
   assert.deepEqual(client.fetchStub.lastCall('/api/run').body, { dryRun: false })
   assert.match(app.text(), /执行完成:/)
   assert.match(app.text(), /已归档 1 个会话/)
+  assert.match(app.text(), /缓存清理已暂停（1 个候选保留，未删除缓存）/)
+  assert.doesNotMatch(app.text(), /已清理 \d+ 个投影缓存/)
 })
 
 test('执行后重新拉取状态、会话与历史', async () => {

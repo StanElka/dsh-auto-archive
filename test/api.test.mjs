@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { access, readFile } from 'node:fs/promises'
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import {
@@ -60,6 +60,10 @@ async function makeApiRuntime(t, options = {}) {
     workspaceRegistry: registry,
     sessionProjectionCache: cache,
   })
+  if (options.rawConfig !== undefined) {
+    await mkdir(dataDir, { recursive: true })
+    await writeFile(path.join(dataDir, 'config.json'), JSON.stringify(options.rawConfig, null, 2), 'utf8')
+  }
   const runtime = createRuntime(ctx, { env: {}, dataDir, dshHome, now: () => NOW })
   await runtime.initialize()
   const rescheduleCalls = []
@@ -136,7 +140,8 @@ test('GET /api/state 返回契约字段与 counts', async (t) => {
     eligibleCache: 1,
   })
   assert.equal(body.nextRunAt, null)
-  assert.equal(body.pluginVersion, '0.1.0')
+  assert.equal(body.pluginVersion, '0.3.0')
+  assert.equal(body.cacheCleanupPaused, true)
   assert.deepEqual(body.warnings, [])
 })
 
@@ -184,6 +189,7 @@ test('GET /api/sessions：按 lastActivity 升序、limit 生效、字段完整'
     'title',
     'workspaceId',
     'workspaceName',
+    'worktree',
   ].sort())
   assert.equal(oldest.title, 'Oldest')
   assert.equal(oldest.workspaceId, 'w1')
@@ -276,6 +282,56 @@ test('POST /api/run：dry-run 返回候选且不写 state', async (t) => {
   assert.deepEqual(registry.calls.archive, [])
   assert.deepEqual(cache.deleted, [])
   assert.equal(await exists(path.join(dataDir, 'state.json')), false)
+})
+
+test('POST /api/run：旧配置显式开启缓存清理时，手动预览/执行都不删除，准确记为 skipped(cache-cleanup-paused)', async (t) => {
+  const { runtime, cache, dataDir } = await makeApiRuntime(t, {
+    rows: [snapshot('legacy-archived', 20)],
+    archived: ['legacy-archived'],
+    snapshots: { 'legacy-archived': { title: 'Legacy Title' } },
+    rawConfig: {
+      version: 1,
+      autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
+      cacheCleanup: { enabled: true, unusedDays: 14 },
+      protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
+      limits: { maxOperationsPerRun: 50 },
+      dryRun: false,
+    },
+  })
+  assert.equal(runtime.getConfig().cacheCleanup.enabled, true)
+  assert.equal(runtime.getConfig().cacheCleanup.unusedDays, 14)
+
+  const dryRes = await call(runtime, {
+    method: 'POST',
+    url: `${API_PREFIX}/api/run`,
+    headers: { 'content-type': 'application/json' },
+    body: { dryRun: true },
+  })
+  const dry = dryRes.json()
+  assert.equal(dryRes.statusCode, 200)
+  assert.deepEqual(dry.cachePurged, [])
+  assert.deepEqual(dry.skipped, [{ id: 'legacy-archived', reason: 'cache-cleanup-paused' }])
+  assert.deepEqual(cache.deleted, [])
+  assert.equal(await exists(path.join(dataDir, 'state.json')), false, 'dry-run 不写 state')
+
+  const realRes = await call(runtime, {
+    method: 'POST',
+    url: `${API_PREFIX}/api/run`,
+    headers: { 'content-type': 'application/json' },
+    body: { dryRun: false },
+  })
+  const real = realRes.json()
+  assert.equal(realRes.statusCode, 200)
+  assert.equal(real.mode, 'manual')
+  assert.deepEqual(real.cachePurged, [])
+  assert.deepEqual(real.skipped, [{ id: 'legacy-archived', reason: 'cache-cleanup-paused' }])
+  assert.deepEqual(real.errors, [])
+  assert.deepEqual(cache.deleted, [])
+  assert.equal(cache.cachedSnapshot({ id: 'legacy-archived' }).values.title, 'Legacy Title')
+  const state = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'))
+  assert.equal(state.history.length, 1)
+  assert.deepEqual(state.lastResult.skipped, [{ id: 'legacy-archived', reason: 'cache-cleanup-paused' }])
+  assert.equal(state.lastResult.cachePurged.length, 0)
 })
 
 test('POST /api/run：并发运行返回 409 busy', async (t) => {

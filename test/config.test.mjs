@@ -24,8 +24,8 @@ test('defaultConfig 返回完整默认值且可安全修改', () => {
   assert.deepEqual(config, {
     version: 1,
     autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
-    cacheCleanup: { enabled: true, unusedDays: 90 },
-    protect: { pinnedSessions: true, sessionIds: [], workspaces: [] },
+    cacheCleanup: { enabled: false, unusedDays: 90 },
+    protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
     limits: { maxOperationsPerRun: 50 },
     dryRun: false,
   })
@@ -50,6 +50,7 @@ test('normalizeConfig 深合并局部配置并保留其它默认值', () => {
   assert.equal(config.autoArchive.enabled, true)
   assert.equal(config.autoArchive.checkIntervalMinutes, 30)
   assert.equal(config.cacheCleanup.unusedDays, 90)
+  assert.equal(config.cacheCleanup.enabled, false)
   assert.equal(config.protect.pinnedSessions, true)
   assert.deepEqual(config.protect.sessionIds, ['s1', 's2'])
   assert.deepEqual(config.protect.workspaces, ['C:\\Work'])
@@ -69,7 +70,7 @@ test('normalizeConfig 坏值逐字段回退默认值并给出 warnings（绝不�
   assert.equal(config.autoArchive.idleDays, 14)
   assert.equal(config.autoArchive.checkIntervalMinutes, 30)
   assert.equal(config.cacheCleanup.unusedDays, 90)
-  assert.equal(config.cacheCleanup.enabled, true)
+  assert.equal(config.cacheCleanup.enabled, false)
   assert.deepEqual(config.protect.sessionIds, [])
   assert.deepEqual(config.protect.workspaces, [])
   assert.equal(config.limits.maxOperationsPerRun, 50)
@@ -139,6 +140,26 @@ test('loadConfig 缺失文件时创建默认 config.json', async (t) => {
   // 目录里没有残留临时文件
   const entries = await readdir(dataDir)
   assert.deepEqual(entries, ['config.json'])
+})
+
+test('loadConfig 保留旧安装持久化的 cacheCleanup.enabled=true 与自定义 unusedDays（保护在运行期）', async (t) => {
+  const { dataDir } = await makeTempDirs(t)
+  await mkdir(dataDir, { recursive: true })
+  const legacy = {
+    version: 1,
+    autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
+    cacheCleanup: { enabled: true, unusedDays: 14 },
+    protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
+    limits: { maxOperationsPerRun: 50 },
+    dryRun: false,
+  }
+  await writeFile(path.join(dataDir, 'config.json'), JSON.stringify(legacy, null, 2), 'utf8')
+  const loaded = await loadConfig(dataDir)
+  assert.equal(loaded.config.cacheCleanup.enabled, true)
+  assert.equal(loaded.config.cacheCleanup.unusedDays, 14)
+  assert.deepEqual(loaded.warnings, [])
+  // 加载/归一化不改写旧文件。
+  assert.deepEqual(JSON.parse(await readFile(path.join(dataDir, 'config.json'), 'utf8')), legacy)
 })
 
 test('loadConfig 部分字段坏值：回退默认值并给出 warning，文件不重写', async (t) => {

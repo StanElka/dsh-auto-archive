@@ -36,7 +36,7 @@ export const inject = [
   'workspaceRegistry',
   'sessionProjectionCache',
 ]
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.3.0'
 
 const LOG_PREFIX = '[dsh-auto-archive]'
 
@@ -189,6 +189,8 @@ export function createRuntime(ctx, options = {}) {
         sessions: readService(ctx, 'sessions'),
         workspaceRegistry: readService(ctx, 'workspaceRegistry'),
         sessionProjectionCache: readService(ctx, 'sessionProjectionCache'),
+        // DSH 0.4+：标题的零 I/O 官方读面在 sessionProjections 上；旧版可缺省。
+        sessionProjections: readService(ctx, 'sessionProjections'),
       }
     },
     getNextRunAt() {

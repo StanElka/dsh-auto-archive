@@ -1,7 +1,7 @@
 /**
  * 单测共用工具：临时目录、假 ctx / 假内核服务、假 HTTP req/res、假定时器。
  *
- * 这些假对象只模拟 CONTRACT.md 依赖到的表面行为，不复制内核实现。
+ * 这些假对象只模拟插件依赖到的表面行为，不复制内核实现。
  * 所有测试都使用 mkdtemp 临时目录，绝不碰真实 `~/.dsh`。
  */
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -32,12 +32,12 @@ export function makeSnapshot(header, extra = {}) {
   return { header, revision: 1, sizeBytes: 1, ...extra }
 }
 
-/** 假 workspaceRegistry（list/getter/archiveSession/unarchiveSession）。 */
-export function makeWorkspaceRegistry({ workspaces = [], archived = [], pinned = [], onArchive } = {}) {
+/** 假 workspaceRegistry（list/getter/archiveSession/unarchiveSession/可选的 0.4 environments）。 */
+export function makeWorkspaceRegistry({ workspaces = [], archived = [], pinned = [], onArchive, environments } = {}) {
   const archivedIds = new Set(archived)
   const pinnedIds = new Set(pinned)
   const calls = { archive: [], unarchive: [] }
-  return {
+  const registry = {
     calls,
     list() {
       return workspaces.map((workspace) => ({
@@ -66,6 +66,8 @@ export function makeWorkspaceRegistry({ workspaces = [], archived = [], pinned =
       else archivedIds.delete(sessionId)
     },
   }
+  if (environments !== undefined) registry.environments = environments
+  return registry
 }
 
 /** 假 sessionProjectionCache：cachedSnapshot + requireTable().delete 记录。 */
@@ -95,6 +97,34 @@ export function makeProjectionCache({ snapshots = {}, deleteImpl } = {}) {
     },
     requireTable() {
       return table
+    },
+  }
+}
+
+/**
+ * 假 sessionProjections（DSH 0.4+）：getProjectionsFromCache(header, keys?, options?)。
+ * - snapshots: 当前 Session 格式的缓存行（id → { title: '...' }）
+ * - lowerFormatSnapshots: 更低格式写下的行，仅 options.acceptLowerFormatVersion === true 时命中
+ */
+export function makeSessionProjections({ snapshots = {}, lowerFormatSnapshots = {}, onGet } = {}) {
+  const calls = []
+  return {
+    calls,
+    getProjectionsFromCache(header, keys, options) {
+      calls.push({ header, keys, options })
+      if (typeof onGet === 'function') onGet(header, keys, options)
+      const id = header?.id
+      let source = snapshots
+      if (!(id in source) && options?.acceptLowerFormatVersion === true) source = lowerFormatSnapshots
+      const value = source[id]
+      if (value === undefined) return undefined
+      const values = {}
+      const wanted = Array.isArray(keys) ? keys : Object.keys(value)
+      for (const key of wanted) {
+        if (Object.hasOwn(value, key)) values[key] = value[key]
+      }
+      if (Object.keys(values).length === 0) return undefined
+      return { asOfSeq: 1, values }
     },
   }
 }
