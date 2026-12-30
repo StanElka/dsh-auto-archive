@@ -2,7 +2,7 @@
  * test-client/harness.mjs
  *
  * C 角色测试夹具：在纯 Node 环境里加载「无构建、手写 ModuleLoader」的
- * plugin/client.js，并给它一套最小但够用的伪浏览器环境：
+ * client.js，并给它一套最小但够用的伪浏览器环境：
  *
  *   - createDocumentStub()  极简 document（head/appendChild/removeChild/style 节点）
  *   - createReactStub()     最小 React 桩（createElement + hooks + mount/settle/act）
@@ -22,7 +22,9 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
-export const CLIENT_PATH = path.join(HERE, '..', 'client.js')
+export const CLIENT_PATH = fs.existsSync(path.join(HERE, '..', 'plugin', 'client.js'))
+  ? path.join(HERE, '..', 'plugin', 'client.js')
+  : path.join(HERE, '..', 'client.js')
 export const PLUGIN_ID = 'dsh-auto-archive'
 
 // ---------------------------------------------------------------------------
@@ -487,7 +489,7 @@ export function createFetchStub(handler) {
 // ---------------------------------------------------------------------------
 
 /**
- * 加载 plugin/client.js（不执行任何真实网络 I/O）。
+ * 加载 client.js（不执行任何真实网络 I/O）。
  *
  * options:
  *   fetch            自定义 fetch 桩（默认 createFetchStub(options.handler)）

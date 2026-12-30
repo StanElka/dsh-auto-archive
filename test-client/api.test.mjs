@@ -127,8 +127,8 @@ test('defaultConfig 每次返回全新对象，默认值与 §4 一致', () => {
   assert.deepEqual(first, {
     version: 1,
     autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
-    cacheCleanup: { enabled: true, unusedDays: 90 },
-    protect: { pinnedSessions: true, sessionIds: [], workspaces: [] },
+    cacheCleanup: { enabled: false, unusedDays: 90 },
+    protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
     limits: { maxOperationsPerRun: 50 },
     dryRun: false,
   })
@@ -190,9 +190,10 @@ test('buildConfigPayload 只提交 schema 内字段，数字夹紧、名单按�
 
   assert.deepEqual(payload, {
     autoArchive: { enabled: true, idleDays: 1, checkIntervalMinutes: 1 },
-    cacheCleanup: { enabled: true, unusedDays: 1 },
+    cacheCleanup: { enabled: false, unusedDays: 1 },
     protect: {
       pinnedSessions: true,
+      worktrees: true,
       sessionIds: ['session-1', 'session-2'],
       workspaces: ['D:/work/a'],
     },
@@ -227,6 +228,7 @@ test('normalizeState 对空响应给出安全默认（effective 回退 config）
   assert.equal(state.nextRunAt, 0)
   assert.equal(state.lastResult, null)
   assert.equal(state.pluginVersion, '')
+  assert.equal(state.cacheCleanupPaused, true)
   assert.deepEqual(state.counts, T.normalizeCounts(null))
   assert.deepEqual(state.warnings, [], '缺 warnings 时为 []')
 })
@@ -248,6 +250,7 @@ test('normalizeState 映射完整响应', () => {
     counts: { stored: 3, live: 1, archived: 2, pinned: 1, eligibleArchive: 1, eligibleCache: 2 },
     nextRunAt: '1700000060000',
     pluginVersion: '0.1.0',
+    cacheCleanupPaused: true,
   })
   assert.equal(state.config.autoArchive.idleDays, 21)
   assert.equal(state.effective.dryRun, true)
@@ -257,6 +260,7 @@ test('normalizeState 映射完整响应', () => {
   assert.equal(state.lastResult.mode, 'manual')
   assert.deepEqual(state.counts, { stored: 3, live: 1, archived: 2, pinned: 1, eligibleArchive: 1, eligibleCache: 2 })
   assert.equal(state.pluginVersion, '0.1.0')
+  assert.equal(state.cacheCleanupPaused, true)
 })
 
 test('normalizeSessions 兼容裸数组与 {sessions}，丢弃坏行并补齐默认', () => {
@@ -379,7 +383,8 @@ test('formatTime / formatRelative / formatIdle / shortId', () => {
 
 test('statusLabel / statusClass 覆盖各状态', () => {
   assert.equal(T.statusLabel(null), '—')
-  assert.equal(T.statusLabel({ archived: true, eligibleCache: true }), '可清理缓存')
+  assert.equal(T.statusLabel({ archived: true, eligibleCache: true }), '清理已暂停')
+  assert.equal(T.statusLabel({ archived: true, eligibleCache: true }, false), '可清理缓存')
   assert.equal(T.statusLabel({ archived: true, eligibleCache: false }), '已归档')
   assert.equal(T.statusLabel({ protected: true }), '受保护')
   assert.equal(T.statusLabel({ eligibleArchive: true }), '可归档')
@@ -390,6 +395,9 @@ test('statusLabel / statusClass 覆盖各状态', () => {
   assert.equal(T.statusClass({ archived: true }), 'muted')
   assert.equal(T.statusClass({ protected: true }), 'danger')
   assert.equal(T.statusClass({}), 'muted')
+  assert.equal(T.reasonLabel('cache-cleanup-paused'), '缓存清理已暂停，已保留')
+  assert.equal(T.reasonLabel('active'), 'active')
+  assert.equal(T.reasonLabel(''), '?')
 })
 
 test('modeLabel / runSummary 文案', () => {
@@ -399,14 +407,31 @@ test('modeLabel / runSummary 文案', () => {
   assert.equal(T.modeLabel(''), '—')
   assert.equal(T.modeLabel('x'), 'x')
 
-  const result = T.normalizeRunResult({
+  // 旧版本历史里可能仍有 cachePurged：展示文案保持对旧记录的兼容。
+  const legacy = T.normalizeRunResult({
     archived: [{ id: 'a' }, { id: 'b' }],
     cachePurged: [{ id: 'c' }],
     skipped: [{ id: 'd', reason: 'active' }],
     errors: [{ id: 'e', error: 'boom' }],
   })
-  assert.equal(T.runSummary(result, true), '预览(未做任何变更):将归档 2 个会话，将清理 1 个投影缓存，跳过 1 个，错误 1 个')
-  assert.equal(T.runSummary(result, false), '执行完成:已归档 2 个会话，已清理 1 个投影缓存，跳过 1 个，错误 1 个')
+  assert.equal(T.runSummary(legacy, true), '预览(未做任何变更):将归档 2 个会话，将清理 1 个投影缓存，跳过 1 个，错误 1 个')
+  assert.equal(T.runSummary(legacy, false), '执行完成:已归档 2 个会话，已清理 1 个投影缓存，跳过 1 个，错误 1 个')
+
+  // 新版本：缓存清理候选只出现在 skipped(reason=cache-cleanup-paused)，绝不显示为已清理。
+  const paused = T.normalizeRunResult({
+    archived: [{ id: 'a' }, { id: 'b' }],
+    cachePurged: [],
+    skipped: [{ id: 'd', reason: 'active' }, { id: 'e', reason: 'cache-cleanup-paused' }],
+    errors: [{ id: 'f', error: 'boom' }],
+  })
+  assert.equal(
+    T.runSummary(paused, true),
+    '预览(未做任何变更):将归档 2 个会话，缓存清理已暂停（1 个候选保留，未删除缓存），跳过 1 个，错误 1 个',
+  )
+  assert.equal(
+    T.runSummary(paused, false),
+    '执行完成:已归档 2 个会话，缓存清理已暂停（1 个候选保留，未删除缓存），跳过 1 个，错误 1 个',
+  )
   assert.equal(T.runSummary(T.normalizeRunResult({}), true), '预览(未做任何变更):没有符合条件的会话')
 })
 

@@ -76,6 +76,7 @@ test('host 全部返回空对象 {} 时仍渲染完整面板', async () => {
   assert.ok(app.findByTestId('aa-panel'))
   assert.equal(app.findByTestId('aa-error'), null)
   assert.equal(app.findByTestId('aa-loading'), null)
+  assert.ok(app.findByTestId('aa-cache-paused-hint'), '空响应也应显示缓存清理已暂停的说明')
 
   for (const key of ['stored', 'live', 'archived', 'pinned', 'eligibleArchive', 'eligibleCache']) {
     assert.equal(statValue(app, key), '0', key + ' 缺省应为 0')
@@ -170,12 +171,12 @@ test('会话状态徽章与 Tab 计数正确', async () => {
       element.props.className.indexOf('aa-badge') === 0
   })
   assert.deepEqual(badges.map((badge) => badge.props.children), [
-    '可清理缓存', '已归档', '受保护', '可归档', '未到期',
+    '清理已暂停', '已归档', '受保护', '可归档', '未到期',
   ])
 
   assert.equal(app.findByTestId('aa-filter-all').props.children, '全部(5)')
   assert.equal(app.findByTestId('aa-filter-archive').props.children, '可归档(1)')
-  assert.equal(app.findByTestId('aa-filter-cache').props.children, '可清理(1)')
+  assert.equal(app.findByTestId('aa-filter-cache').props.children, '清理候选(1)')
   assert.equal(app.findByTestId('aa-filter-archived').props.children, '已归档(2)')
 
   await app.click('aa-filter-archive')

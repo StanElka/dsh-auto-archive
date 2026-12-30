@@ -12,10 +12,13 @@ import {
   encodeSegment,
   extractProjectedTitle,
   idleDaysOf,
+  looksLikeWorktreePath,
   projectionCacheSessionsRootOf,
   sessionsRootOf,
   titleFromProjectionCache,
   titleFromProjectionFile,
+  titleFromSessionProjections,
+  workspaceMainDirectory,
 } from '../lib/sessions.js'
 import { createRuntime } from '../index.js'
 import { defaultConfig, normalizeConfig } from '../lib/config.js'
@@ -26,6 +29,7 @@ import {
   makeLiveSessions,
   makePersistence,
   makeProjectionCache,
+  makeSessionProjections,
   makeSnapshot,
   makeTempDirs,
   makeWorkspaceRegistry,
@@ -66,6 +70,47 @@ test('titleFromProjectionCache 命中/未命中/异常都容错', () => {
     },
   }
   assert.equal(titleFromProjectionCache(throwing, header), undefined)
+})
+
+test('titleFromSessionProjections：DSH 0.4 官方零 I/O 读面（含 lower-format 与异常回退）', () => {
+  const header = makeHeader('s1')
+  const projections = makeSessionProjections({
+    snapshots: { s1: { title: 'Modern' }, s2: { title: { val: 'Val' } } },
+    lowerFormatSnapshots: { lower: { title: 'FromLowerFormat' } },
+  })
+  assert.equal(titleFromSessionProjections(projections, header), 'Modern')
+  assert.equal(titleFromSessionProjections(projections, makeHeader('s2')), 'Val')
+  assert.equal(titleFromSessionProjections(projections, makeHeader('missing')), undefined)
+  assert.equal(titleFromSessionProjections(projections, makeHeader('lower')), 'FromLowerFormat')
+  // 第一次（当前格式）调用返回 undefined 后，会用 acceptLowerFormatVersion:true 再试一次。
+  assert.ok(
+    projections.calls.some(
+      (call) => call.header?.id === 'lower' && call.options?.acceptLowerFormatVersion === true,
+    ),
+  )
+  assert.equal(titleFromSessionProjections(undefined, header), undefined)
+  assert.equal(titleFromSessionProjections({}, header), undefined)
+  assert.equal(titleFromSessionProjections({ getProjectionsFromCache() { throw new Error('boom') } }, header), undefined)
+  assert.equal(
+    titleFromSessionProjections({ getProjectionsFromCache: () => ({ values: { title: '   ' } }) }, header),
+    undefined,
+  )
+})
+
+test('workspaceMainDirectory：优先旧 path，其次 0.4 environments.mainDirectory，异常/缺失返回 undefined', () => {
+  const environments = {
+    mainDirectory(id) {
+      if (id === 'env-ok') return 'D:\\from-environment'
+      if (id === 'env-throw') throw new Error('boom')
+      return undefined
+    },
+  }
+  assert.equal(workspaceMainDirectory({ environments }, { path: 'C:\\legacy', defaultEnvironmentId: 'env-ok' }), 'C:\\legacy')
+  assert.equal(workspaceMainDirectory({ environments }, { defaultEnvironmentId: 'env-ok' }), 'D:\\from-environment')
+  assert.equal(workspaceMainDirectory({ environments }, { defaultEnvironmentId: 'env-throw' }), undefined)
+  assert.equal(workspaceMainDirectory({ environments }, { defaultEnvironmentId: 'env-missing' }), undefined)
+  assert.equal(workspaceMainDirectory({}, { path: '' }), undefined)
+  assert.equal(workspaceMainDirectory(undefined, undefined), undefined)
 })
 
 test('titleFromProjectionFile 读 <id>.json / 编码名降级', async (t) => {
@@ -177,6 +222,45 @@ test('collectSessionInventory：persistence 缺失时抛错（由 run 捕获）'
   await assert.rejects(() => collectSessionInventory(runtime), /sessionPersistence/)
 })
 
+test('collectSessionInventory：DSH 0.4 无 Workspace.path 时取 environments.mainDirectory，标题走 sessionProjections', async (t) => {
+  const { dshHome, dataDir } = await makeTempDirs(t)
+  const rows = [
+    makeSnapshot(makeHeader('sess:modern', { createdAt: NOW - 10 * DAY_MS, cwd: null })),
+    makeSnapshot(makeHeader('sess:legacy', { createdAt: NOW - 5 * DAY_MS, cwd: null })),
+  ]
+  const environments = {
+    mainDirectory(id) {
+      return id === 'env-modern' ? 'D:\\work\\modern' : undefined
+    },
+  }
+  const registry = makeWorkspaceRegistry({
+    workspaces: [
+      { id: 'w-modern', title: 'Modern', defaultEnvironmentId: 'env-modern', sessionIds: ['sess:modern'] },
+      { id: 'w-legacy', title: 'Legacy', path: 'E:\\work\\legacy', sessionIds: ['sess:legacy'] },
+    ],
+    environments,
+  })
+  const ctx = makeCtx({
+    sessionPersistence: makePersistence(rows),
+    sessions: makeLiveSessions([]),
+    workspaceRegistry: registry,
+    sessionProjections: makeSessionProjections({
+      snapshots: { 'sess:modern': { title: 'Modern Title' } },
+    }),
+  })
+  const runtime = createRuntime(ctx, { env: {}, dataDir, dshHome, now: () => NOW })
+  const inventory = await collectSessionInventory(runtime)
+  const modern = inventory.records.find((record) => record.id === 'sess:modern')
+  const legacy = inventory.records.find((record) => record.id === 'sess:legacy')
+  assert.equal(modern.title, 'Modern Title')
+  assert.equal(modern.workspaceId, 'w-modern')
+  assert.equal(modern.workspaceName, 'Modern')
+  assert.equal(modern.cwd, 'D:\\work\\modern')
+  assert.equal(legacy.workspaceId, 'w-legacy')
+  assert.equal(legacy.cwd, 'E:\\work\\legacy')
+  assert.equal(legacy.title, 'sess:legacy')
+})
+
 test('classifySessions：14 天归档边界（含恰好 14 天）', () => {
   const config = defaultConfig()
   const records = [
@@ -276,4 +360,33 @@ test('idleDaysOf / computeCounts', () => {
     eligibleArchive: 2,
     eligibleCache: 1,
   })
+})
+
+test('looksLikeWorktreePath 只认 .agents/worktrees 检出目录', () => {
+  assert.equal(looksLikeWorktreePath('D:/repo/.agents/worktrees/dsh-abc'), true)
+  assert.equal(looksLikeWorktreePath('C:\\repo\\.agents\\worktrees\\x'), true)
+  assert.equal(looksLikeWorktreePath('/home/u/repo/.agents/worktrees/y'), true)
+  assert.equal(looksLikeWorktreePath('D:/repo/.agents'), false)
+  assert.equal(looksLikeWorktreePath('D:/repo/src'), false)
+  assert.equal(looksLikeWorktreePath(undefined), false)
+  assert.equal(looksLikeWorktreePath(null), false)
+})
+
+test('classifySessions：工作树会话默认受保护，关闭 protect.worktrees 后可归档', () => {
+  const config = defaultConfig()
+  const records = [
+    { id: 'in-worktree', lastActivityMs: NOW - 30 * DAY_MS, archived: false, pinned: false, workspaceId: 'w', cwd: 'D:/repo/.agents/worktrees/x', worktree: true },
+    { id: 'normal', lastActivityMs: NOW - 30 * DAY_MS, archived: false, pinned: false, workspaceId: 'w', cwd: 'D:/repo', worktree: false },
+  ]
+  const byId = Object.fromEntries(classifySessions(records, config, NOW).map((record) => [record.id, record]))
+  assert.equal(byId['in-worktree'].eligibleArchive, false)
+  assert.equal(byId['in-worktree'].protected, true)
+  assert.equal(byId['in-worktree'].reason, 'worktree')
+  assert.equal(byId.normal.eligibleArchive, true)
+
+  const relaxed = defaultConfig()
+  relaxed.protect.worktrees = false
+  const relaxedById = Object.fromEntries(classifySessions(records, relaxed, NOW).map((record) => [record.id, record]))
+  assert.equal(relaxedById['in-worktree'].eligibleArchive, true)
+  assert.equal(relaxedById['in-worktree'].reason, undefined)
 })

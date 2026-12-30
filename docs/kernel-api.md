@@ -10,6 +10,12 @@
 >
 > 抽取方法：`tools/extract-pkgs.mjs` 从 `app.asar` 的 `dsh/node_modules/@deepseek-ai/<pkg>` 还原源码到 `tools/kernel/<pkg>/`。
 > 本仓库不重新分发内核包；`tools/kernel` 只是离线阅读副本。
+>
+> **2026-12-30 DSH 0.4.0-rc.2 复核**：`sessionProjectionCache.cachedSnapshot()` 已移除，标题改读
+> `ctx.sessionProjections.getProjectionsFromCache(header, keys?, options?)`；Workspace 不再有 `path`，
+> 主目录从 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 取得；
+> WebServer 路由默认要求认证。插件现同时兼容 0.2.2–0.4.x，详见 README「DSH 0.4 适配（0.3.0）」；
+> 本文其余 0.2.x 细节仅作历史参考。
 
 ---
 
@@ -18,7 +24,7 @@
 | 问题 | 结论 |
 |---|---|
 | 服务名 | `webServer`、`sessionPersistence`、`sessions`、`workspaceRegistry`、`sessionProjectionCache`（**全部小驼峰，均已源码确认**） |
-| 投影缓存删除 | `ctx.sessionProjectionCache.requireTable().delete(id)` → `Promise<boolean>`；不存在返回 `false` 不抛错 |
+| 投影缓存删除 | **Issue #1 起暂停**：旧结论 `requireTable().delete(id)` 建立在 0.2.1-rc.3 上；0.2.2-rc.5 中 `requireTable` 是 private，且整条删除会让冷会话列表变 Untitled（见 §5 注） |
 | 归档 | `await ctx.workspaceRegistry.archiveSession(id)`；有活动会话抛 `WorkspaceActiveSessionError`（**不要**传 `stopActivity:true`） |
 | 枚举会话 | `await ctx.sessionPersistence.list()`；materialized 条目含 `formatStatus`/`sizeBytes`，**pending 条目没有这两个字段** |
 | 标题 | `ctx.sessionProjectionCache.cachedSnapshot(header, ['title'])` → `{asOfSeq, values:{title}}` 或 `undefined` |
@@ -64,8 +70,8 @@ import(name, getOuterStack) {
 
 ### 1.4 对本插件的实际要求
 
-- **host 半边**（`plugin/index.js`、`plugin/lib/**`）：目前只 import `node:*` 内置模块 —— 最安全，零解析风险。若将来要 `import { Service } from '@deepseek-ai/cordis'`，按 1.2 的机制**可行**，但无必要（插件用 `export const name/inject/apply` 的函数式入口即可，`dsh-meme` 就是这样）。
-- **client 半边**（`plugin/client.js`）：不写 `import`，用 ModuleLoader 的 `factory(require)`；`const React = require('react')` 由宿主注入。**不要**在 client 里 `import '@deepseek-ai/*'`。
+- **host 半边**（`index.js`、`lib/**`）：目前只 import `node:*` 内置模块 —— 最安全，零解析风险。若将来要 `import { Service } from '@deepseek-ai/cordis'`，按 1.2 的机制**可行**，但无必要（插件用 `export const name/inject/apply` 的函数式入口即可，`dsh-meme` 就是这样）。
+- **client 半边**（`client.js`）：不写 `import`，用 ModuleLoader 的 `factory(require)`；`const React = require('react')` 由宿主注入。**不要**在 client 里 `import '@deepseek-ai/*'`。
 - 结论：**本地 `file:` 插件与市场安装插件在模块解析上无差别**；限制只来自 profile 的 pnpm 安装与 `dsh.profile.bundles` 接线。
 
 ---
@@ -133,7 +139,7 @@ await flush(): Promise<void>
 
 - `projectKey(cwd)`：工作目录的稳定编码；无 cwd 的会话落在 `_no-cwd`。
 - 文件名随格式版本/压缩而变：`session.jsonl`（v0）、`session.vN.jsonl`、可带 `.zstd`。
-- **只 stat 文件取 `mtimeMs`，不要读内容**（CONTRACT §6.1 硬约束）。B 的实现 `plugin/lib/sessions.js` 已按 `session(?:\.v\d+)?\.jsonl(?:\.zstd)?` 正则扫描，正确。
+- **只 stat 文件取 `mtimeMs`，不要读内容**。实现 `lib/sessions.js` 按 `session(?:\.v\d+)?\.jsonl(?:\.zstd)?` 正则扫描。
 
 ---
 
@@ -222,7 +228,13 @@ await unpinSession(sessionId): Promise<void>                                    
 
 ---
 
-## 5. `ctx.sessionProjectionCache`（投影缓存）★ 唯一允许删除的东西
+## 5. `ctx.sessionProjectionCache`（投影缓存）—— 历史核对；清理已暂停
+
+> ⚠️ **2026-12-19 Issue #1 复核（DSH 0.2.2-rc.5）**：`cachedSnapshot()` / `cachedPredecessorTitle()`
+> 是会话列表的零 I/O 读取面，记录缺失时列表**不会**为显示标题回读 transcript；整条删除投影记录
+> 会让冷会话显示为 Untitled。0.2.2-rc.5 的 `requireTable()` 在类型声明里是 **private**，宿主也没有
+> 公开的裁剪/保留列表字段的接口。因此插件已暂停表 API 与单文件两条删除路径（见 README「Issue #1」）。
+> 下文保留旧版（0.2.1-rc.3）的读取/格式核对记录；5.2 的删除用法**不再执行**。
 
 包：`tools/kernel/dsh-session-projection-cache`；服务名 **`sessionProjectionCache`**；`super(ctx, "sessionProjectionCache")`（`lib/index.js:377`）；`inject: ["storageDomain", "sessionProjections", "sessions"]`。
 
@@ -249,10 +261,10 @@ recordFor(id, expected?): CheckpointRecord | undefined     // 同步
 - 返回 `undefined` 的情形：没有记录、生命周期不匹配、当前格式下无可用行、表未初始化。**必须容忍 `undefined`**，插件应回退到直接读投影 json（见 5.4）。
 - 同步、零 I/O（内存表）。
 
-### 5.2 表句柄（删除入口）
+### 5.2 表句柄（旧版核对；0.2.2-rc.5 中为 private，清理已暂停）
 
 ```ts
-requireTable(): KvTable          // lib/index.js:357，公开
+requireTable(): KvTable          // lib/index.js:357；旧版核对时可见，但 0.2.2-rc.5 的 .d.ts 标记为 private
 ```
 
 - 表未初始化（`this.table === undefined`，只在 `[Service.init]` 里赋值）时抛
@@ -269,7 +281,7 @@ requireTable(): KvTable          // lib/index.js:357，公开
 
 `delete` 实现见 `dsh-storage-domain` 的 `KvTableImpl`（`delete` 内先 `if (!this.records.has(key)) return false`，再 `await this.host.unit.deleteRecord(...)`）。
 
-⇒ 插件清理动作（CONTRACT §6.3）：
+⇒ 旧版插件清理动作（**Issue #1 起暂停，不得执行**）：
 ```js
 const table = ctx.sessionProjectionCache.requireTable()
 const existed = await table.delete(sessionId)   // false = 本来就没有缓存，不算错误
@@ -287,7 +299,7 @@ const existed = await table.delete(sessionId)   // false = 本来就没有缓存
       "identity": { "formatVersion": 4, "createdAt": 1793000000000, "cwd": "C:\\work\\x", "isSeeded": false },
       "rows": { "title": { "ver": 1, "seq": 195, "val": "标题" }, "...": { } } } }
   ```
-- 非法/过期记录会被**移到 `<id>.json.bak.<stamp>`**（`backup-and-skip`），不会直接删 —— 所以插件删 `<id>.json` 是安全的，且 `.bak` 文件不属于插件清理范围（不要动）。
+- 非法/过期记录会被**移到 `<id>.json.bak.<stamp>`**（`backup-and-skip`），不会直接删。注意：格式合法、只是陈旧的记录**不会**被移走；删掉它会让列表标题变成缺失，因此当前版本不删除任何投影缓存记录（`.bak` 也不属于插件清理范围）。
 
 ### 5.4 兜底读标题（当 `cachedSnapshot` 不可用时）
 
@@ -297,7 +309,7 @@ CONTRACT §6.1 要求两级兜底，与内核行为一致：
 2. 直接读 `<DSH_HOME>/storages/session_projcache/sessions/<id>.json` 的 `record.rows.title.val`
 3. 再失败 → 用 id
 
-B 的实现 `plugin/lib/sessions.js` 已有 `titleFromProjectionCache` / `titleFromProjectionFile` / `resolveSessionTitle`，签名与上述一致。
+`lib/sessions.js` 的标题解析链见 README「DSH 0.4 适配（0.3.0）」；`titleFromProjectionCache` / `titleFromProjectionFile` / `resolveSessionTitle` 保留旧版兼容。
 
 ---
 
@@ -473,7 +485,7 @@ slots.inject('settings.section', () => slots.register(
 | 1 | scratch profile 里**真正 boot** 并加载本地 `file:` 插件（`@deepseek-ai/cordis` 解析 + patch 合成 + `/plugins` 客户端 bundle） | 【未核实】Lead 正在做（autoarchive-e2e profile） | 若失败，安装机制需换方案（如直接手写 profile package.json + pnpm install） |
 | 2 | `dsh plugin --profile <name> install`（无参数）行为 | 【未核实】只验证了 `add` | 回滚步骤里用它重建；失败可退回手写 package.json + `pnpm install` |
 | 3 | desktop profile 是应用独占管理：运行中改 `package.json`/`cordis.patch.yml` 是否会被覆盖或需要重启 | 【未核实】 | 最终安装必须「先关 DSH → 改 → 启动」 |
-| 4 | 非 ASCII 路径（本仓库的中文路径）作为 `file:` 源是否可用 | 【未核实】只用 ASCII 临时路径测过 | 最终安装建议先 `pnpm pack` 成 tgz 再装，或复制到 ASCII 路径 |
+| 4 | 非 ASCII 路径（本仓库 `D:\DSH插件开发\...`）作为 `file:` 源是否可用 | 【未核实】只用 ASCII 临时路径测过 | 最终安装建议先 `pnpm pack` 成 tgz 再装，或复制到 ASCII 路径 |
 | 5 | client bundle 在真实 GUI 中加载（`/plugins` 路由、ModuleLoader id 匹配、settings.section 出现） | 【未核实】只有 dsh-meme 的同构实证 | C 的 client.js 必须逐字对齐 §8.1 |
 | 6 | `cachedSnapshot` 在「会话从未产生 projection 写」时返回 `undefined` 的概率 | 【源码】确定会 | 标题必须走两级兜底（§5.4） |
 | 7 | 真实 `workspace.json` 里 `archivedSessionIds` 的现有值 | 只读检查过格式，未记录具体值 | 插件只追加/移除，不重写整个数组语义 |

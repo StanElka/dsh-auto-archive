@@ -5,6 +5,7 @@ import path from 'node:path'
 
 import { API_PREFIX } from '../lib/api.js'
 import { defaultConfig } from '../lib/config.js'
+import { CACHE_CLEANUP_PAUSED_REASON } from '../lib/run.js'
 import { apply, createLogger, createRuntime, inject, name, readService } from '../index.js'
 import {
   NOW,
@@ -160,6 +161,66 @@ test('apply：首巡后可自动巡检（mode=auto）并写 state.json', async (
   assert.equal(state.lastResult.mode, 'auto')
   assert.equal(state.lastResult.archived[0].id, 's1')
   assert.ok(Number.isFinite(state.lastRunAt))
+})
+
+test('定时入口不能绕过缓存保护：旧配置 enabled=true/unusedDays=14，首巡与后续间隔都只跳过、自动归档仍工作', async (t) => {
+  const { dataDir, dshHome } = await makeTempDirs(t)
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(
+    path.join(dataDir, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      autoArchive: { enabled: true, idleDays: 14, checkIntervalMinutes: 30 },
+      cacheCleanup: { enabled: true, unusedDays: 14 },
+      protect: { pinnedSessions: true, worktrees: true, sessionIds: [], workspaces: [] },
+      limits: { maxOperationsPerRun: 50 },
+      dryRun: false,
+    }),
+    'utf8',
+  )
+  const DAY = 24 * 60 * 60 * 1000
+  const timers = makeFakeTimers()
+  const registry = makeWorkspaceRegistry({ archived: ['session-old-archived'] })
+  const cache = makeProjectionCache({ snapshots: { 'session-old-archived': { title: 'Old Title' } } })
+  const persistence = makePersistence([
+    makeSnapshot({ type: 'session', version: 4, id: 'session-old-archived', createdAt: NOW - 20 * DAY, cwd: 'C:\\x', isSeeded: false }),
+    makeSnapshot({ type: 'session', version: 4, id: 'session-idle', createdAt: NOW - 30 * DAY, cwd: 'C:\\x', isSeeded: false }),
+  ])
+  const ctx = makeCtx(fullServices({ workspaceRegistry: registry, sessionProjectionCache: cache, sessionPersistence: persistence }))
+  await apply(ctx, { dataDir, dshHome, timers, now: () => NOW })
+
+  // 第 1 轮（首巡 60s）：自动归档仍执行；旧配置的缓存清理候选只记 skipped。
+  timers.advance(60_000)
+  await waitFor(async () => {
+    if (!(await exists(path.join(dataDir, 'state.json')))) return false
+    const state = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'))
+    return state.history.length === 1
+  })
+  const state1 = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'))
+  assert.deepEqual(registry.calls.archive, ['session-idle'])
+  assert.equal(state1.lastResult.mode, 'auto')
+  assert.deepEqual(state1.lastResult.archived.map((operation) => operation.id), ['session-idle'])
+  assert.deepEqual(state1.lastResult.cachePurged, [])
+  assert.deepEqual(state1.lastResult.skipped, [{ id: 'session-old-archived', reason: CACHE_CLEANUP_PAUSED_REASON }])
+  assert.deepEqual(cache.deleted, [])
+  assert.equal(cache.cachedSnapshot({ id: 'session-old-archived' }).values.title, 'Old Title')
+
+  // 第 2 轮（30 分钟间隔）：重复定时触发仍不删除缓存。
+  timers.fireIntervals()
+  await waitFor(async () => {
+    const state = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'))
+    return state.history.length === 2
+  })
+  const state2 = JSON.parse(await readFile(path.join(dataDir, 'state.json'), 'utf8'))
+  assert.deepEqual(state2.lastResult.cachePurged, [])
+  // 第一轮刚归档的 session-idle（创建已 30 天）在第二轮也进入清理候选；两者都只跳过、不删除。
+  assert.deepEqual(state2.lastResult.skipped, [
+    { id: 'session-idle', reason: CACHE_CLEANUP_PAUSED_REASON },
+    { id: 'session-old-archived', reason: CACHE_CLEANUP_PAUSED_REASON },
+  ])
+  assert.deepEqual(cache.deleted, [])
+  assert.equal(cache.cachedSnapshot({ id: 'session-old-archived' }).values.title, 'Old Title')
+  for (const entry of ctx.effects) entry.disposer?.()
 })
 
 test('apply：配置文件预先关闭两个开关 → 不调度', async (t) => {

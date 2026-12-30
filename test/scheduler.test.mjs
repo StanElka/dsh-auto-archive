@@ -53,8 +53,16 @@ test('checkIntervalMs / schedulingEnabled 边界', () => {
   assert.equal(checkIntervalMs({ autoArchive: { checkIntervalMinutes: 9999 } }), 1440 * 60_000)
 
   assert.equal(schedulingEnabled(normalizeConfig({}).config), true)
-  assert.equal(schedulingEnabled(normalizeConfig({ autoArchive: { enabled: false } }).config), true)
-  assert.equal(schedulingEnabled(normalizeConfig({ cacheCleanup: { enabled: false } }).config), true)
+  assert.equal(schedulingEnabled(normalizeConfig({ autoArchive: { enabled: false } }).config), false)
+  // 旧配置显式开启缓存清理时仍会调度巡检；保护由 run.js 的暂停逻辑负责，调度本身不会删除缓存。
+  assert.equal(
+    schedulingEnabled(normalizeConfig({ autoArchive: { enabled: false }, cacheCleanup: { enabled: true } }).config),
+    true,
+  )
+  assert.equal(
+    schedulingEnabled(normalizeConfig({ autoArchive: { enabled: true }, cacheCleanup: { enabled: false } }).config),
+    true,
+  )
   assert.equal(
     schedulingEnabled(normalizeConfig({ autoArchive: { enabled: false }, cacheCleanup: { enabled: false } }).config),
     false,

@@ -2,14 +2,15 @@
 /**
  * dsh-auto-archive —— 安全 e2e（不启动 DSH、不碰真实 ~/.dsh）
  *
- * 思路：用「真实 plugin/index.js 的 apply()」+「真实 node:http 服务」+「真实临时磁盘文件」
+ * 思路：用「真实 index.js 的 apply()」+「真实 node:http 服务」+「真实临时磁盘文件」
  * +「按内核语义实现的假服务（workspaceRegistry / sessionProjectionCache / sessionPersistence）」
  * 组装一个最小宿主，然后只通过 HTTP API 驱动插件，验证：
  *
  *  1. GET  /api/state、/api/sessions 的计数与候选正确；
  *  2. dryRun 零副作用（transcript / 投影缓存 / workspace.json / state.json 哈希全不变）；
  *  3. 真跑：只归档 idle 且非保护的会话；活动会话 skipped:'active'；预算超出的 skipped:'limit'；
- *  4. 清理只删「已归档 + 超 unusedDays」的 projcache json，transcript 哈希不变；
+ *  4. Issue #1：旧配置 cacheCleanup.enabled=true 下，清理候选只记 skipped(cache-cleanup-paused)；
+ *     表 API 与单文件都不删除，projcache/transcript 哈希不变、缓存标题仍可读；
  *  5. /api/restore 恢复归档；
  *  6. 回环防护 403 / 404 / 405 / 400；
  *  7. 并发单飞（第二次 run 返回 busy）；
@@ -26,15 +27,19 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { promises as fsp } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { runIssue1Regression } from './issue1-regression.mjs'
+
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
-const PLUGIN_ENTRY = path.join(REPO, 'index.js')
+const PLUGIN_ROOT = existsSync(path.join(REPO, 'plugin', 'index.js')) ? path.join(REPO, 'plugin') : REPO
+const PLUGIN_ENTRY = path.join(PLUGIN_ROOT, 'index.js')
 
 const DAY = 24 * 60 * 60 * 1000
 /** 固定"现在"：2026-01-01T00:00:00Z（与单测一致，避免时钟抖动）。 */
@@ -233,21 +238,34 @@ function createFakeKernel({ dshHome, sessions, liveIds = new Set(), activeIds = 
     async flush() {},
   }
 
+  const cacheDeleted = []
   const sessionProjectionCache = {
+    // 模拟 DSH 0.2.2-rc.5 冷列表的零 I/O 读面：读的是投影缓存记录里的 rows（标题/列表元数据）。
+    // 记录文件被删后这里必须返回 undefined —— 真实列表不会为了标题回读 transcript。
     cachedSnapshot(meta, keys) {
       const file = path.join(projectionDir, `${meta?.id}.json`)
-      // 假实现同步读不可行，这里用内存表模拟内核的同步内存表。
-      const value = projectionTitles.get(meta?.id)
-      if (value === undefined) return undefined
-      const values = {}
-      for (const key of keys ?? ['title']) {
-        if (key === 'title') values.title = value
+      let document
+      try {
+        document = JSON.parse(readFileSync(file, 'utf8'))
+      } catch {
+        return undefined
       }
-      return { asOfSeq: 42, values }
+      const rows = document?.record?.rows
+      if (!rows || typeof rows !== 'object') return undefined
+      const values = {}
+      for (const key of keys ?? Object.keys(rows)) {
+        if (rows[key] !== undefined) values[key] = rows[key].val
+      }
+      const keysPresent = Object.keys(values)
+      if (keysPresent.length === 0) return undefined
+      let asOfSeq = Infinity
+      for (const key of keysPresent) asOfSeq = Math.min(asOfSeq, rows[key].seq)
+      return { asOfSeq, values }
     },
     requireTable() {
       return {
         async delete(sessionId) {
+          cacheDeleted.push(sessionId)
           const file = path.join(projectionDir, `${sessionId}.json`)
           if (!(await exists(file))) return false
           await fsp.rm(file, { force: true })
@@ -256,9 +274,6 @@ function createFakeKernel({ dshHome, sessions, liveIds = new Set(), activeIds = 
       }
     },
   }
-
-  const projectionTitles = new Map()
-  for (const row of sessions) projectionTitles.set(row.header.id, row.title)
 
   const sessionsService = {
     get(id) {
@@ -276,6 +291,7 @@ function createFakeKernel({ dshHome, sessions, liveIds = new Set(), activeIds = 
     workspaceRegistry,
     sessionPersistence,
     sessionProjectionCache,
+    cacheDeleted,
     sessions: sessionsService,
   }
 }
@@ -541,8 +557,10 @@ async function main() {
     assertOk(state0.json?.counts?.pinned === 1, `counts.pinned === 1（实际 ${state0.json?.counts?.pinned}）`)
     assertOk(state0.json?.counts?.eligibleArchive === 3, `counts.eligibleArchive === 3（实际 ${state0.json?.counts?.eligibleArchive}）`)
     assertOk(state0.json?.counts?.eligibleCache === 2, `counts.eligibleCache === 2（实际 ${state0.json?.counts?.eligibleCache}）`)
-    assertOk(state0.json?.pluginVersion === '0.1.0', 'pluginVersion === 0.1.0')
+    assertOk(state0.json?.pluginVersion === '0.3.0', 'pluginVersion === 0.3.0')
     assertOk(state0.json?.config?.limits?.maxOperationsPerRun === 3, 'config 从 config.json 读取（预算 3）')
+    assertOk(state0.json?.config?.cacheCleanup?.enabled === true, '旧配置显式 cacheCleanup.enabled=true 被原样载入（不靠默认值）')
+    assertOk(state0.json?.cacheCleanupPaused === true, 'state 明确标记 cacheCleanupPaused=true')
 
     console.log('\n[2] GET /api/sessions：排序与分类字段')
     const sessionsResp = await httpJson(base, { pathname: '/dsh-auto-archive/api/sessions?limit=200' })
@@ -577,7 +595,9 @@ async function main() {
       `dry-run 预览归档候选（实际 ${JSON.stringify(dry.json?.archived?.map((item) => item.id))}）`,
     )
     const drySkipped = new Map((dry.json?.skipped ?? []).map((item) => [item.id, item.reason]))
-    assertOk(drySkipped.get('session-e-archived-old') === 'limit', 'dry-run 中清理候选因预算 3 记 limit')
+    assertOk((dry.json?.cachePurged ?? []).length === 0, 'dry-run 不把清理候选标成将清理')
+    assertOk(drySkipped.get('session-e-archived-old') === 'cache-cleanup-paused', 'dry-run 中清理候选标为 cache-cleanup-paused')
+    assertOk(drySkipped.get('session-f-archived-new') === 'cache-cleanup-paused', 'dry-run 中清理候选 F 也标为 cache-cleanup-paused')
     assertOk(
       (await hashTree(path.join(dshHome, 'sessions'))) === transcriptBefore,
       'dry-run 后 transcript 树哈希不变',
@@ -589,7 +609,7 @@ async function main() {
       : '<missing>'
     assertOk(stateAfterDry === stateBefore, 'dry-run 不写 state.json')
 
-    console.log('\n[4] 真跑第一轮：归档 + 活动跳过 + 预算 limit')
+    console.log('\n[4] 真跑第一轮：归档 + 活动跳过 + 缓存清理暂停（不占预算）')
     const run1 = await httpJson(base, { method: 'POST', pathname: '/dsh-auto-archive/api/run', body: { dryRun: false } })
     assertOk(run1.status === 200 && run1.json?.ok === true, 'POST /api/run {dryRun:false} → 200 ok')
     assertOk(run1.json?.mode === 'manual', `mode === manual（实际 ${run1.json?.mode}）`)
@@ -597,9 +617,9 @@ async function main() {
     assertOk(JSON.stringify(run1Archived) === JSON.stringify(['session-a-idle', 'session-c-idle']), `归档 A、C（实际 ${JSON.stringify(run1Archived)}）`)
     const run1Skipped = new Map((run1.json?.skipped ?? []).map((item) => [item.id, item.reason]))
     assertOk(run1Skipped.get('session-b-active') === 'active', '活动会话 B skipped: active')
-    assertOk(run1Skipped.get('session-e-archived-old') === 'limit', '清理候选 E 因预算 limit')
-    assertOk(run1Skipped.get('session-f-archived-new') === 'limit', '清理候选 F 因预算 limit')
-    assertOk((run1.json?.cachePurged ?? []).length === 0, '第一轮未清理任何缓存（预算被归档用完）')
+    assertOk(run1Skipped.get('session-e-archived-old') === 'cache-cleanup-paused', '清理候选 E 记 cache-cleanup-paused')
+    assertOk(run1Skipped.get('session-f-archived-new') === 'cache-cleanup-paused', '清理候选 F 记 cache-cleanup-paused')
+    assertOk((run1.json?.cachePurged ?? []).length === 0, '第一轮未清理任何缓存（清理已暂停）')
 
     const workspaceAfterRun1 = JSON.parse(await fsp.readFile(kernel.workspaceFile, 'utf8'))
     assertOk(
@@ -608,12 +628,13 @@ async function main() {
       'workspace.json archivedSessionIds 追加 A、C（归档只写 registry）',
     )
     assertOk((await hashTree(path.join(dshHome, 'sessions'))) === transcriptBefore, '第一轮后 transcript 树哈希不变')
+    assertOk(kernel.cacheDeleted.length === 0, '第一轮后表 API delete 从未被调用')
     assertOk((await hashTree(kernel.projectionDir)) === projcacheBefore, '第一轮后投影缓存树哈希不变（清理未执行）')
     assertOk((await hashTree(attachmentsDir)) === attachmentsBefore, '第一轮后 attachments 哈希不变')
     const state1 = JSON.parse(await fsp.readFile(path.join(dataDir, 'state.json'), 'utf8'))
     assertOk(state1.history.length === 1, `state.history 长度 1（实际 ${state1.history.length}）`)
 
-    console.log('\n[5] 放宽预算 + 第二轮：清理只删 eligible 的 projcache json')
+    console.log('\n[5] 放宽预算 + 第二轮：旧配置仍不删除 projcache，标题保持可读')
     const configResp = await httpJson(base, {
       method: 'POST',
       pathname: '/dsh-auto-archive/api/config',
@@ -626,11 +647,20 @@ async function main() {
     const run2Skipped = new Map((run2.json?.skipped ?? []).map((item) => [item.id, item.reason]))
     assertOk(run2Skipped.get('session-b-active') === 'active', '第二轮 B 仍 active 跳过')
     const purged = (run2.json?.cachePurged ?? []).map((item) => item.id)
-    assertOk(JSON.stringify(purged) === JSON.stringify(['session-e-archived-old', 'session-f-archived-new']), `清理 E、F（实际 ${JSON.stringify(purged)}）`)
-    assertOk(!(await exists(path.join(kernel.projectionDir, 'session-e-archived-old.json'))), 'E 的 projcache json 已删除')
-    assertOk(!(await exists(path.join(kernel.projectionDir, 'session-f-archived-new.json'))), 'F 的 projcache json 已删除')
+    assertOk(purged.length === 0, `第二轮 cachePurged 为空（实际 ${JSON.stringify(purged)}）`)
+    assertOk(run2Skipped.get('session-e-archived-old') === 'cache-cleanup-paused', '第二轮 E 记 cache-cleanup-paused')
+    assertOk(run2Skipped.get('session-f-archived-new') === 'cache-cleanup-paused', '第二轮 F 记 cache-cleanup-paused')
+    assertOk(kernel.cacheDeleted.length === 0, '第二轮后表 API delete 从未被调用')
+    assertOk(await exists(path.join(kernel.projectionDir, 'session-e-archived-old.json')), 'E 的 projcache json 仍保留')
+    assertOk(await exists(path.join(kernel.projectionDir, 'session-f-archived-new.json')), 'F 的 projcache json 仍保留')
     assertOk(await exists(path.join(kernel.projectionDir, 'session-g-archived-fresh.json')), 'G（未满 90 天）projcache 保留')
     assertOk(await exists(path.join(kernel.projectionDir, 'session-a-idle.json')), 'A（归档但未满 90 天）projcache 保留')
+    // 模拟冷列表读缓存：E/F 的标题仍能从 projcache 读出，不会显示 Untitled。
+    const snapshotE = kernel.sessionProjectionCache.cachedSnapshot({ id: 'session-e-archived-old' }, ['title'])
+    const snapshotF = kernel.sessionProjectionCache.cachedSnapshot({ id: 'session-f-archived-new' }, ['title'])
+    assertOk(snapshotE?.values?.title === '标题-session-e-archived-old', '第二轮后 E 的缓存标题仍可读')
+    assertOk(snapshotF?.values?.title === '标题-session-f-archived-new', '第二轮后 F 的缓存标题仍可读')
+    assertOk((await hashTree(kernel.projectionDir)) === projcacheBefore, '第二轮后投影缓存树哈希与最初一致')
     assertOk((await hashTree(path.join(dshHome, 'sessions'))) === transcriptBefore, '第二轮后 transcript 树哈希不变')
     assertOk((await hashTree(attachmentsDir)) === attachmentsBefore, '第二轮后 attachments 哈希不变')
     assertOk(await exists(sessions[0].artifact), '会话目录/日志仍在（未删会话）')
@@ -692,6 +722,10 @@ async function main() {
     assertOk(webServer.routes().prefixes.length === 0, 'dispose 后 prefix 路由已移除')
     const afterDispose = await httpJson(base, { pathname: '/dsh-auto-archive/api/state' })
     assertOk(afterDispose.status === 404, 'dispose 后请求 → 404（路由不存在）')
+
+    console.log('\n[10] Issue #1 规模回归：9 条归档 / 41 条缓存，30 天阈值，两轮 + 冷启动')
+    const issue1 = await runIssue1Regression()
+    checks += issue1.checks
 
     console.log(`\n[done] ${checks} 项断言通过`)
   } finally {
